@@ -1041,7 +1041,20 @@
   }
 
   /* ---------- Доступ: просмотр по ссылке vs калькулятор за кодом ---------- */
-  var GATE_HASH='9aaf689fbcdfe9f64a071f9cbe28ae44193fa218e72af24456f44bed64583b4d'; // SHA-256 кода доступа (1008)
+  // Коды доступа (SHA-256). 1008 — бессрочно; year — 1 год; free — 1 месяц.
+  var HASH_PERM ='9aaf689fbcdfe9f64a071f9cbe28ae44193fa218e72af24456f44bed64583b4d'; // 1008
+  var HASH_YEAR ='4cb4ea25583c25647247ae96fc90225d99ad7a6fabc3e2c2fd13c502e323cd9e'; // year
+  var HASH_MONTH='ad95d5fa651ba86d8923fe1238d24a4f1988a752acfe426ac72ac7c04471bc17'; // free
+  var DAY=86400000;
+  function isUnlocked(){
+    try{
+      if(localStorage.getItem('acg_ok')==='1') return true;   // бессрочно
+      var u=+localStorage.getItem('acg_until')||0;
+      if(u && Date.now()<u) return true;                      // срок ещё не истёк
+      if(u) localStorage.removeItem('acg_until');              // истёк — снять
+    }catch(e){}
+    return false;
+  }
   function sha256(s){
     return crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)).then(function(buf){
       return [].map.call(new Uint8Array(buf),function(b){return ('0'+b.toString(16)).slice(-2);}).join('');
@@ -1056,12 +1069,15 @@
       var cb=$('btn-calc'); if(cb) cb.textContent='Рассчитать';
       return; }
     if(hasShareData()){ document.body.classList.add('view-only'); return; }   // клиент по ссылке — только результат
-    if(localStorage.getItem('acg_ok')==='1') return;                          // уже разблокировано на этом устройстве
+    if(isUnlocked()) return;                                                  // уже разблокировано (бессрочно или срок не истёк)
     document.body.classList.add('locked');                                    // прямой заход — код
+    var unlock=function(){ document.body.classList.remove('locked'); };
     var submit=function(){
       var code=$('lock-code').value||'';
       sha256(code).then(function(h){
-        if(h===GATE_HASH){ try{localStorage.setItem('acg_ok','1');}catch(e){} document.body.classList.remove('locked'); }
+        if(h===HASH_PERM){ try{localStorage.setItem('acg_ok','1');localStorage.removeItem('acg_until');}catch(e){} unlock(); }
+        else if(h===HASH_YEAR){ try{localStorage.setItem('acg_until', String(Date.now()+365*DAY));}catch(e){} unlock(); }
+        else if(h===HASH_MONTH){ try{localStorage.setItem('acg_until', String(Date.now()+30*DAY));}catch(e){} unlock(); }
         else { $('lock-err').textContent='Неверный код'; $('lock-code').value=''; }
       }).catch(function(){ $('lock-err').textContent='Ошибка проверки'; });
     };
