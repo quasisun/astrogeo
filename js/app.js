@@ -339,6 +339,8 @@
       var _bc=$('btn-cities'); if(_bc){ _bc.classList.add('btn-primary'); _bc.classList.remove('btn-ghost'); }
       ensureRefCities(function(){ state.map.refCities=window.ACG_CITIES_REF||[]; state.map.draw(); });
     }
+    // детальная география (реки/озёра/моря + чёткие берега) — грузится лениво один раз, для всех режимов
+    ensureGeo(function(){ state.map.setGeo(window.ACG_GEO); state.map.draw(); });
     state.map.draw();
   }
 
@@ -362,6 +364,33 @@
       }
       state.map.draw();
     };
+
+    // Полный экран. Пытаемся нативный Fullscreen API (нужен allowfullscreen у iframe в Tilda);
+    // если недоступен (напр. iframe без разрешения) — запасной режим: карта на весь блок страницы.
+    var fsBtn=$('btn-fs'), wrap=document.querySelector('.map-wrap');
+    if(fsBtn && wrap){
+      function syncFs(){
+        var on = (document.fullscreenElement===wrap) || wrap.classList.contains('fs-fallback');
+        fsBtn.classList.toggle('btn-primary',on);
+        fsBtn.textContent = on ? '✕ Свернуть карту' : '⛶ Во весь экран';
+        state.map.resize(); state.map.clampPan(); state.map.draw();
+      }
+      fsBtn.onclick=function(){
+        if(document.fullscreenElement===wrap){ document.exitFullscreen(); return; }
+        if(wrap.classList.contains('fs-fallback')){ wrap.classList.remove('fs-fallback'); setTimeout(syncFs,60); return; }
+        var req=wrap.requestFullscreen||wrap.webkitRequestFullscreen;
+        if(req){
+          var pr=req.call(wrap);
+          if(pr&&pr.catch) pr.catch(function(){ wrap.classList.add('fs-fallback'); setTimeout(syncFs,60); });
+        } else { wrap.classList.add('fs-fallback'); setTimeout(syncFs,60); }
+      };
+      document.addEventListener('fullscreenchange', function(){ setTimeout(syncFs,70); });
+      document.addEventListener('webkitfullscreenchange', function(){ setTimeout(syncFs,70); });
+      // Esc в запасном режиме (нативный Fullscreen Esc обрабатывает сам)
+      document.addEventListener('keydown', function(e){
+        if(e.key==='Escape' && wrap.classList.contains('fs-fallback')){ wrap.classList.remove('fs-fallback'); setTimeout(syncFs,60); }
+      });
+    }
   }
 
   // Ленивая загрузка плотного справочника городов (~1 МБ) — только при первом включении слоя.
@@ -374,6 +403,19 @@
     s.src='data/cities-ref.js?v=39';
     s.onload=function(){ _refLoading=false; cb&&cb(); };
     s.onerror=function(){ _refLoading=false; };
+    document.head.appendChild(s);
+  }
+
+  // Ленивая загрузка детальной географии (~0.6 МБ в gzip) — один раз при первом показе карты.
+  var _geoLoading=false;
+  function ensureGeo(cb){
+    if(window.ACG_GEO){ cb&&cb(); return; }
+    if(_geoLoading) return;
+    _geoLoading=true;
+    var s=document.createElement('script');
+    s.src='data/geo-detail.js?v=47';
+    s.onload=function(){ _geoLoading=false; cb&&cb(); };
+    s.onerror=function(){ _geoLoading=false; };
     document.head.appendChild(s);
   }
 
@@ -485,7 +527,7 @@
 
   function showLinePanel(info,dist){
     var head=$('ip-head'); head.style.background='linear-gradient(135deg,'+info.color+','+shade(info.color)+')';
-    head.innerHTML='<span class="g">'+info.glyph+'</span><div class="t"><div class="p">'+info.planetRu+'</div><div class="l">'+info.typeRu+'</div></div><span class="close" id="ip-close">✕</span>';
+    head.innerHTML='<span class="g">'+info.glyph+'</span><div class="t"><div class="p">'+info.planetRu+'</div><div class="l">'+info.typeRu+'</div></div><div class="ip-ctrls"><button class="ip-btn" id="ip-min" type="button" title="Свернуть" aria-label="Свернуть">–</button><button class="ip-btn" id="ip-close" type="button" title="Закрыть" aria-label="Закрыть">✕</button></div>';
     var b=$('ip-body');
     b.innerHTML=
       '<div class="ip-score">'+ringSVG(info.overall)+
@@ -500,9 +542,9 @@
   }
 
   function showPointPanel(geo,sc){
-    var head=$('ip-head'); head.style.background='var(--grad)';
+    var head=$('ip-head'); head.style.background='linear-gradient(135deg,var(--c-red),var(--c-orange))';
     var place='Точка '+geo.lat.toFixed(1)+'°, '+geo.lon.toFixed(1)+'°';
-    head.innerHTML='<span class="g">⌖</span><div class="t"><div class="p">'+place+'</div><div class="l">Анализ локации</div></div><span class="close" id="ip-close">✕</span>';
+    head.innerHTML='<span class="g">⌖</span><div class="t"><div class="p">'+place+'</div><div class="l">Анализ локации</div></div><div class="ip-ctrls"><button class="ip-btn" id="ip-min" type="button" title="Свернуть" aria-label="Свернуть">–</button><button class="ip-btn" id="ip-close" type="button" title="Закрыть" aria-label="Закрыть">✕</button></div>';
     var doms=sc.dominant.map(function(d){return '<span class="pill"><span style="color:'+ACG.COLORS[d.planet]+'">'+ACG.GLYPH[d.planet]+'</span> '+ACG.NAME_RU[d.planet]+' '+d.type+'</span>';}).join('');
     $('ip-body').innerHTML=
       '<div class="ip-score">'+ringSVG(sc.overall)+'<div class="meta"><b>Общая благоприятность места</b><br>Доминирующие влияния:</div></div>'+
@@ -532,10 +574,18 @@
     return txt;
   }
 
+  function closePanel(){ $('infopanel').classList.remove('open','min'); }
   function openPanel(){
-    $('infopanel').classList.add('open');
-    $('ip-close').onclick=function(){$('infopanel').classList.remove('open');};
+    var ip=$('infopanel');
+    ip.classList.add('open'); ip.classList.remove('min');
+    $('ip-close').onclick=closePanel;
+    $('ip-min').onclick=function(){ ip.classList.toggle('min'); };
+    // свернуть/развернуть кликом по шапке (кроме кнопок)
+    $('ip-head').onclick=function(e){ if(e.target.closest('.ip-btn'))return; ip.classList.toggle('min'); };
   }
+  document.addEventListener('keydown', function(e){
+    if(e.key==='Escape'){ var ip=$('infopanel'); if(ip&&ip.classList.contains('open')) closePanel(); }
+  });
   function shade(hex){ // затемнить цвет для градиента
     var n=parseInt(hex.slice(1),16);
     var r=Math.max(0,(n>>16)-30),g=Math.max(0,((n>>8)&255)-30),b=Math.max(0,(n&255)-30);

@@ -17,6 +17,7 @@
     this.showHeat = false;
     this.cityScores = [];       // [{name,lat,lon,score}] — города с оценкой
     this.refCities = [];        // [name,lat,lon,popK] — плотный справочник (LOD при зуме)
+    this.geo = null;            // детальная география (суша/реки/озёра) с рамками для отбраковки
     this.showCities = false;
     this.visPlanet = {};        // planet -> bool
     this.visType = {MC:true,IC:true,ASC:true,DSC:true};
@@ -91,7 +92,7 @@
 
   MapView.prototype.zoomAt=function(px,py,factor){
     var g=this.toGeo(px,py);
-    this.z=Math.max(1,Math.min(12,this.z*factor));
+    this.z=Math.max(1,Math.min(18,this.z*factor));
     // удержать точку под курсором
     var s=this.baseScale*this.z;
     this.panX=px-(g.lon+180)*s;
@@ -123,13 +124,13 @@
   MapView.prototype.draw=function(){
     var c=this.ctx, W=this.W, H=this.H;
     c.clearRect(0,0,W,H);
-    // океан
-    c.fillStyle='#f3f9ff'; c.fillRect(0,0,W,H);
+    // океан / моря (фон)
+    c.fillStyle = this.geo ? '#dcebf7' : '#f3f9ff'; c.fillRect(0,0,W,H);
     var s=this.baseScale*this.z, ww=s*360;
     // рисуем мир и слои с горизонтальным повтором (для бесшовной прокрутки)
     for(var rep=-1;rep<=1;rep++){
       c.save(); c.translate(rep*ww,0);
-      this._drawWorld(c,s);
+      if(this.geo) this._drawDetail(c,rep*ww); else this._drawWorld(c,s);
       c.restore();
     }
     if(this.showHeat&&this.heat) this._drawHeat(c,s,ww);
@@ -147,27 +148,36 @@
   // Чем сильнее зум — тем больше мелких городов проявляется. Антиналожение по сетке.
   MapView.prototype._drawCities=function(c){
     var self=this, W=this.W, H=this.H, z=this.z;
-    // Антиналожение по сетке. Когда показываем подписи — ячейка шире (подпись длиннее точки),
-    // иначе названия налезают друг на друга при сильном зуме.
-    var withLabels = z>=2.0;
-    var cw = withLabels ? 112 : 44, ch = withLabels ? 26 : 44;
-    var occ=Object.create(null);
-    function key(x,y){ return ((x/cw)|0)+'|'+((y/ch)|0); }
+    // Антиналожение по РЕАЛЬНЫМ рамкам подписей: занятые прямоугольники копятся в placed,
+    // подпись рисуется только если её рамка ни с чем не пересекается. Точка всегда «застолбляет»
+    // своё место, поэтому даже при максимальном приближении названия не налезают друг на друга.
+    var placed=[]; // {x,y,w,h}
+    function hit(x,y,w,h){
+      for(var i=0;i<placed.length;i++){ var r=placed[i];
+        if(x<r.x+r.w && x+w>r.x && y<r.y+r.h && y+h>r.y) return true; }
+      return false;
+    }
+    function reserve(x,y,w,h){ placed.push({x:x,y:y,w:w,h:h}); }
+    c.textBaseline='middle';
 
-    // 1) оценённые города (как раньше): цветные по благоприятности, занимают ячейки
+    // 1) оценённые города: цветная точка всегда; подпись — если помещается
     var lo=(this.cityLo!=null)?this.cityLo:45, hi=(this.cityHi!=null)?this.cityHi:80, rng=(hi-lo)||1;
-    var labelScores=z>=2.4;
+    var labelScores=z>=2.2;
     (this.cityScores||[]).forEach(function(ct){
       var p=self.toScreen(ct.lon,ct.lat);
-      if(p.x<-8||p.x>W+8||p.y<-8||p.y>H+8) return;
-      occ[key(p.x,p.y)]=1;
+      if(p.x<-30||p.x>W+30||p.y<-14||p.y>H+14) return;
       c.beginPath(); c.arc(p.x,p.y,4.5,0,7); c.fillStyle=heatRamp((ct.score-lo)/rng); c.fill();
       c.strokeStyle='#fff'; c.lineWidth=1.6; c.stroke();
-      if(labelScores){ c.fillStyle='#2a2326'; c.font='bold 10px Arial'; c.fillText(ct.name+' ('+ct.score+')', p.x+7, p.y+3); }
+      reserve(p.x-5,p.y-5,10,10);
+      if(labelScores){
+        c.font='bold 11px Arial';
+        var txt=ct.name+' ('+ct.score+')', w=c.measureText(txt).width, lx=p.x+7, ly=p.y;
+        if(!hit(lx,ly-7,w,14)){ c.fillStyle='#2a2326'; c.fillText(txt,lx,ly); reserve(lx,ly-7,w+2,14); }
+      }
     });
 
-    // 2) справочные города (серые): крупнейшие сначала; число рассматриваемых растёт с зумом,
-    //    благодаря чему при приближении проявляются всё более мелкие города.
+    // 2) справочные города (серые): крупнейшие сначала; число растёт с зумом (мелкие проявляются).
+    //    Если точка попадает на уже занятое место — город пропускаем целиком (нет мешанины).
     var ref=this.refCities;
     if(ref && ref.length){
       var K=Math.max(600, Math.min(ref.length, Math.round(260*Math.pow(z,1.9))));
@@ -176,12 +186,71 @@
       for(var i=0;i<K;i++){
         var r=ref[i];                             // [name, lat, lon, popK]
         var p=self.toScreen(r[2], r[1]);
-        if(p.x<-8||p.x>W+8||p.y<-8||p.y>H+8) continue;
-        var kk=key(p.x,p.y); if(occ[kk]) continue; occ[kk]=1;
+        if(p.x<-30||p.x>W+30||p.y<-14||p.y>H+14) continue;
+        if(hit(p.x-3,p.y-3,6,6)) continue;        // точка налезает — не рисуем этот город
         c.beginPath(); c.arc(p.x,p.y,2.3,0,7); c.fillStyle='#7b8794'; c.fill();
-        if(labelRefs){ c.fillStyle='#54606b'; c.fillText(r[0], p.x+5, p.y+3); }
+        reserve(p.x-3,p.y-3,6,6);
+        if(labelRefs){
+          var w2=c.measureText(r[0]).width, lx2=p.x+5, ly2=p.y;
+          if(!hit(lx2,ly2-6,w2,13)){ c.fillStyle='#54606b'; c.fillText(r[0],lx2,ly2); reserve(lx2,ly2-6,w2+2,13); }
+        }
       }
     }
+    c.textBaseline='alphabetic';
+  };
+
+  // Подготовка детальной географии: считаем геонрамку каждого объекта (для быстрой отбраковки).
+  // raw = window.ACG_GEO: {land:[[ring,...],...], lakes:[[sr,ring],...], rivers:[[sr,line],...]}
+  MapView.prototype.setGeo=function(raw){
+    if(!raw){ this.geo=null; return; }
+    function bbox(pts,b){ for(var i=0;i<pts.length;i++){var x=pts[i][0],y=pts[i][1];
+      if(x<b[0])b[0]=x; if(y<b[1])b[1]=y; if(x>b[2])b[2]=x; if(y>b[3])b[3]=y; } }
+    var land=[], lakes=[], rivers=[], i;
+    for(i=0;i<(raw.land||[]).length;i++){ var rings=raw.land[i]; var b=[180,90,-180,-90];
+      for(var r=0;r<rings.length;r++) bbox(rings[r],b); land.push({b:b,rings:rings}); }
+    for(i=0;i<(raw.lakes||[]).length;i++){ var lk=raw.lakes[i]; var rg=lk[1]; var bl=[180,90,-180,-90];
+      bbox(rg,bl); lakes.push({b:bl,ring:rg}); }
+    for(i=0;i<(raw.rivers||[]).length;i++){ var rv=raw.rivers[i]; var ln=rv[1]; var br=[180,90,-180,-90];
+      bbox(ln,br); rivers.push({b:br,sr:rv[0],c:ln}); }
+    this.geo={land:land,lakes:lakes,rivers:rivers};
+  };
+
+  // Детальный слой: суша+границы (чёткий контур), озёра и реки (вода) с отбраковкой по видимой рамке.
+  // xoff — горизонтальное смещение текущего повтора мира (для корректной отбраковки при бесшовной прокрутке).
+  MapView.prototype._drawDetail=function(c,xoff){
+    var G=this.geo, W=this.W, H=this.H, self=this, z=this.z;
+    // виден ли объект (экранная рамка пересекается с полотном); крошечные при отдалении пропускаем
+    function vis(b){
+      var a=self.toScreen(b[0],b[3]), d=self.toScreen(b[2],b[1]);
+      var x0=Math.min(a.x,d.x)+xoff, x1=Math.max(a.x,d.x)+xoff;
+      var y0=Math.min(a.y,d.y), y1=Math.max(a.y,d.y);
+      if(x1<0||x0>W||y1<0||y0>H) return false;
+      if((x1-x0)<1.3 && (y1-y0)<1.3) return false;   // субпиксельные объекты — не рисуем
+      return true;
+    }
+    function path(pts){ for(var k=0;k<pts.length;k++){var p=self.toScreen(pts[k][0],pts[k][1]);
+      if(k===0)c.moveTo(p.x,p.y);else c.lineTo(p.x,p.y);} }
+
+    // суша + границы стран (одним слоем, заливка с чётной-нечётной для внутренних водоёмов)
+    c.fillStyle='#f4efe3'; c.strokeStyle='#c2b48f'; c.lineWidth=0.7;
+    for(var i=0;i<G.land.length;i++){ var L=G.land[i]; if(!vis(L.b))continue;
+      c.beginPath();
+      for(var rr=0;rr<L.rings.length;rr++){ path(L.rings[rr]); c.closePath(); }
+      c.fill('evenodd'); c.stroke();
+    }
+    // озёра (вода)
+    c.fillStyle='#cfe3f2'; c.strokeStyle='#b4d2e8'; c.lineWidth=0.5;
+    for(var j=0;j<G.lakes.length;j++){ var K=G.lakes[j]; if(!vis(K.b))continue;
+      c.beginPath(); path(K.ring); c.closePath(); c.fill(); c.stroke();
+    }
+    // реки (LOD по зуму: при отдалении — только крупные)
+    var rmax = z<1.6 ? 3 : (z<3 ? 5 : (z<6 ? 8 : 99));
+    c.strokeStyle='#9cc4e2'; c.lineCap='round'; c.lineJoin='round';
+    for(var t=0;t<G.rivers.length;t++){ var R=G.rivers[t]; if(R.sr>rmax)continue; if(!vis(R.b))continue;
+      c.lineWidth=Math.max(0.5,(6-Math.min(R.sr,6))*0.35);
+      c.beginPath(); path(R.c); c.stroke();
+    }
+    c.lineCap='butt'; c.lineJoin='miter';
   };
 
   MapView.prototype._drawWorld=function(c,s){
